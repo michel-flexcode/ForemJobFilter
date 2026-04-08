@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "ForemJobFilter",
-  "version": "1.0",
-  "description": "Hide irrelevant job offers on Forem",
+  "name": "Forem Job Filter",
+  "version": "1.1.0",
+  "description": "Filter and hide irrelevant job offers on Forem in real-time with customizable whitelist and blacklist",
   "icons": {
     "128": "icon128.png"
   },
@@ -15,10 +15,11 @@
   "content_scripts": [
     {
       "matches": ["https://www.leforem.be/recherche-offres/*"],
+      "css": ["styles.css"],
       "js": ["content.js"]
     }
   ],
   "action": {
-    "default_title": "ForemJobFilter"
+    "default_title": "Forem Job Filter"
   }
 }

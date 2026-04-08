@@ -1,26 +1,21 @@
 /**
  * Forem Job Filter - Background Service Worker
  * =============================================
- * Gère la persistence des données et la communication avec les content scripts.
- * Ce fichier centralise TOUS les accès au storage pour une meilleure maintenabilité.
- * 
- * Responsabilités :
- * - Écouter les messages des content scripts
- * - Lire/écrire dans le storage navigateur
- * - Répondre avec les données demandées
- * 
- * Architecture :
- * - Message passing asynchrone (cross-browser compatible)
- * - Une seule couche d'abstraction pour le storage
- * - Prêt pour futur popup (utilisera aussi ces messages)
+ * Manages data persistence and message relay with content scripts.
+ * This file centralizes all storage operations for maintainability.
+ *
+ * Responsibilities:
+ * - Listen to messages from content scripts
+ * - Read/write from browser storage
+ * - Route messages to appropriate handlers
+ *
+ * Architecture:
+ * - Async message passing (cross-browser compatible)
+ * - Single abstraction layer for storage
+ * - Ready to support future popup/panels
  */
 
-// ============================================================================
-// CONFIG
-// ============================================================================
-
-const api = typeof browser !== "undefined" ? browser : chrome;
-const isPromiseApi = typeof browser !== "undefined";
+const API = typeof browser !== "undefined" ? browser : chrome;
 
 const STORAGE_KEYS = {
   blacklist: "blacklist",
@@ -28,46 +23,41 @@ const STORAGE_KEYS = {
   options: "filterOptions"
 };
 
-// ============================================================================
-// STORAGE OPERATIONS (promisified for consistency)
-// ============================================================================
-
 /**
- * Lit depuis le storage navigateur.
- * @param {Array} keys - Clés à lire
- * @returns {Promise}
+ * Retrieve data from browser storage (cross-browser compatible)
+ * @param {string[]} keys - Keys to retrieve
+ * @returns {Promise<Object>} Resolved storage object
  */
-function storageGet(keys) {
-  if (isPromiseApi) {
-    return api.storage.local.get(keys);
-  }
-
+async function storageGet(keys) {
   return new Promise((resolve) => {
-    api.storage.local.get(keys, (result) => resolve(result || {}));
+    API.storage.local.get(keys, (result) => {
+      resolve(result || {});
+    });
   });
 }
 
 /**
- * Écrit dans le storage navigateur.
- * @param {Object} data - Données à écrire
- * @returns {Promise}
+ * Write data to browser storage (cross-browser compatible)
+ * @param {Object} data - Data to persist
+ * @returns {Promise<void>}
  */
-function storageSet(data) {
-  if (isPromiseApi) {
-    return api.storage.local.set(data);
-  }
-
-  return new Promise((resolve) => {
-    api.storage.local.set(data, () => resolve());
+async function storageSet(data) {
+  return new Promise((resolve, reject) => {
+    API.storage.local.set(data, () => {
+      if (API.runtime.lastError) {
+        reject(new Error(API.runtime.lastError.message));
+      } else {
+        resolve();
+      }
+    });
   });
 }
 
-// ============================================================================
-// MESSAGE HANDLERS
-// ============================================================================
-
 /**
- * Gère le message "loadState" : récupère all config du storage.
+ * Handle "loadState" message: retrieve all configuration from storage
+ * @param {Object} message - Message from content script
+ * @param {Function} sendResponse - Callback to send response
+ * @returns {void}
  */
 async function handleLoadState(message, sendResponse) {
   try {
@@ -82,73 +72,70 @@ async function handleLoadState(message, sendResponse) {
       data: {
         blacklist: result[STORAGE_KEYS.blacklist] || [],
         whitelist: result[STORAGE_KEYS.whitelist] || [],
-        options: result[STORAGE_KEYS.options] || {}
+        options: result[STORAGE_KEYS.options] || { filterEnabled: true }
       }
     });
   } catch (error) {
+    console.error("[Background] loadState failed:", error);
     sendResponse({ success: false, error: error.message });
   }
 }
 
 /**
- * Gère le message "saveState" : persiste la config complète.
+ * Handle "saveState" message: persist complete configuration
+ * @param {Object} message - Message containing blacklist, whitelist, options
+ * @param {Function} sendResponse - Callback to send response
+ * @returns {void}
  */
 async function handleSaveState(message, sendResponse) {
   try {
     await storageSet({
-      [STORAGE_KEYS.blacklist]: message.blacklist || [],
-      [STORAGE_KEYS.whitelist]: message.whitelist || [],
-      [STORAGE_KEYS.options]: message.options || {}
+      [STORAGE_KEYS.blacklist]: Array.isArray(message.blacklist) ? message.blacklist : [],
+      [STORAGE_KEYS.whitelist]: Array.isArray(message.whitelist) ? message.whitelist : [],
+      [STORAGE_KEYS.options]: message.options && typeof message.options === "object" ? message.options : {}
     });
 
     sendResponse({ success: true });
   } catch (error) {
+    console.error("[Background] saveState failed:", error);
     sendResponse({ success: false, error: error.message });
   }
 }
 
-// ============================================================================
-// MESSAGE ROUTER
-// ============================================================================
-
 /**
- * Dispatcher central pour tous les messages provenant des content scripts.
- * Extensible pour futurs handlers (popup, devtools, etc.).
+ * Central message dispatcher for content scripts
+ * Extensible for future handlers (popup, panels, etc.)
  */
-api.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Sans type, ignorer
-  if (!message || !message.type) {
-    return;
+API.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") {
+    console.warn("[Background] Invalid message received");
+    sendResponse({ success: false, error: "Invalid message format" });
+    return false;
   }
 
-  // Router les messages vers les bons handlers
   switch (message.type) {
     case "loadState":
       handleLoadState(message, sendResponse);
-      return true; // indiquer que la response est asynchrone
+      return true;
 
     case "saveState":
       handleSaveState(message, sendResponse);
       return true;
 
     default:
-      console.warn(`[Background] Unknown message type: ${message.type}`);
+      console.warn(`[Background] Unknown message type: "${message.type}"`);
       sendResponse({ success: false, error: "Unknown message type" });
       return false;
   }
 });
 
-// ============================================================================
-// LIFECYCLE
-// ============================================================================
-
-// Optionnel : cleanup or init logic au démarrage de l'extension
-api.runtime.onInstalled.addListener((details) => {
+/**
+ * Lifecycle: initialization on install/update
+ */
+API.runtime.onInstalled.addListener((details) => {
   if (details.reason === "install") {
-    console.log("[Background] Extension installée");
-    // Futur : naviguer vers page de bienvenue, init config, etc.
+    console.log("[Background] Extension installed");
   } else if (details.reason === "update") {
-    console.log("[Background] Extension mise à jour");
-    // Futur : migration de config, cleanup, etc.
+    console.log("[Background] Extension updated");
   }
 });

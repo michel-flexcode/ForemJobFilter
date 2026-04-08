@@ -1,23 +1,23 @@
 /**
- * Forem Job Filter - Content Script (LinkedIn-Ready)
- * =====================================================
- * Injecte un panneau de filtrage moderne avec tags interactifs.
- * 
- * Responsabilités :
- * - Détecte et filtre les offres d'emploi en temps réel
- * - Gère l'interaction utilisateur (ajout/suppression de mots-clés via tags)
- * - Affiche un compteur live des offres filtrées
- * - Communique avec le background pour la persistence (via message passing)
- * 
- * Architecture :
- * - Pas de dépendances externes (vanilla JS)
+ * Forem Job Filter - Content Script
+ * ==================================
+ * Injects a modern filtering panel with interactive tags.
+ *
+ * Responsibilities:
+ * - Detect and filter job offers in real-time
+ * - Handle user interactions (add/remove keywords via tags)
+ * - Display live counter of filtered offers
+ * - Communicate with background for persistence (via message passing)
+ *
+ * Architecture:
+ * - No external dependencies (vanilla JS)
  * - Compatible Chrome & Firefox (cross-browser API wrappers)
- * - Message passing avec background.js pour isolation des concerns
- * - MutationObserver pour écouter les changements dynamiques du DOM
- * - State immutable et functional pour la maintenabilité
+ * - Message passing with background.js for separation of concerns
+ * - MutationObserver for watching dynamic DOM changes
+ * - Immutable state and functional approach for maintainability
  */
 
-const api = typeof browser !== "undefined" ? browser : chrome;
+const API = typeof browser !== "undefined" ? browser : chrome;
 
 const STORAGE_KEYS = {
   blacklist: "blacklist",
@@ -38,10 +38,7 @@ const JOB_CARD_SELECTOR = [
 
 const JOB_CARD_ROOT_SELECTOR = ".refCardContainer.formated-card-container, .formated-card-container, .job-offer-card, .job-offer";
 
-// ============================================================================
-// STATE MANAGEMENT
-// ============================================================================
-
+/** @type {Object} Application state */
 const state = {
   blacklist: [],
   whitelist: [],
@@ -50,17 +47,35 @@ const state = {
 
 let panelRefs = null;
 let filterTimer = null;
+let mutationObserver = null;
 
+/**
+ * Normalize text for matching: removes accents, handles invisible chars, converts to lowercase
+ * @param {string} value - Text to normalize
+ * @returns {string} Normalized text
+ */
 function normalizeTextForMatch(value) {
   const clean = String(value || "")
+    // Remove zero-width characters and BOM
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    // Replace non-breaking space with regular space
     .replace(/\u00A0/g, " ")
+    // Normalize Unicode (NFD) to decompose accents
+    .normalize("NFD")
+    // Remove diacritical marks
+    .replace(/[\u0300-\u036F]/g, "")
+    // Collapse multiple spaces into one
     .replace(/\s+/g, " ")
     .trim();
 
   return clean.toLowerCase();
 }
 
+/**
+ * Deduplicate and normalize keywords list
+ * @param {string[]} list - List of keywords
+ * @returns {string[]} Deduplicated and normalized keywords
+ */
 function normalizeKeywords(list) {
   const seen = new Set();
   const output = [];
@@ -77,9 +92,13 @@ function normalizeKeywords(list) {
   return output;
 }
 
+/**
+ * Retrieve state from storage via background script
+ * @returns {Promise<Object>} Storage data or empty object on error
+ */
 function storageGet() {
   return new Promise((resolve) => {
-    api.runtime.sendMessage({ type: "loadState" }, (response) => {
+    API.runtime.sendMessage({ type: "loadState" }, (response) => {
       if (response && response.success) {
         resolve(response.data);
       } else {
@@ -90,9 +109,14 @@ function storageGet() {
   });
 }
 
+/**
+ * Persist state to storage via background script
+ * @param {Object} data - Data to save
+ * @returns {Promise<void>}
+ */
 function storageSet(data) {
   return new Promise((resolve) => {
-    api.runtime.sendMessage(
+    API.runtime.sendMessage(
       {
         type: "saveState",
         blacklist: data[STORAGE_KEYS.blacklist] || [],
@@ -111,6 +135,10 @@ function storageSet(data) {
   });
 }
 
+/**
+ * Get all unique job card DOM elements from the page
+ * @returns {HTMLElement[]} Array of unique job card elements
+ */
 function getJobCards() {
   const directCards = Array.from(document.querySelectorAll(JOB_CARD_SELECTOR));
   const titleFallbackCards = Array.from(document.querySelectorAll(".offre-card-title"))
@@ -132,18 +160,29 @@ function getJobCards() {
   return uniqueCards;
 }
 
+/**
+ * Determine if a job should be hidden based on filters
+ * @param {string} text - Job offer text content
+ * @returns {boolean} True if job should be hidden
+ */
 function shouldHideJob(text) {
   if (!text) return false;
 
   const source = normalizeTextForMatch(text);
 
+  // Whitelist has priority: if match found, keep visible
   if (state.whitelist.length > 0 && state.whitelist.some(needle => source.includes(needle))) {
     return false;
   }
 
+  // Blacklist: hide if match found
   return state.blacklist.some(needle => source.includes(needle));
 }
 
+/**
+ * Apply filtering to all job cards and return statistics
+ * @returns {Object} Object with hiddenCount and totalCount
+ */
 function filterJobs() {
   const jobCards = getJobCards();
   let hiddenCount = 0;
@@ -168,6 +207,10 @@ function filterJobs() {
   };
 }
 
+/**
+ * Update filter statistics display
+ * @returns {void}
+ */
 function renderStats() {
   if (!panelRefs) {
     return;
@@ -176,13 +219,17 @@ function renderStats() {
   const stats = filterJobs();
 
   if (!state.filterEnabled) {
-    panelRefs.hiddenCount.textContent = `Filtre désactivé • ${stats.totalCount} offre${stats.totalCount !== 1 ? 's' : ''}`;
+    panelRefs.hiddenCount.textContent = `Filter disabled • ${stats.totalCount} offer${stats.totalCount !== 1 ? 's' : ''}`;
     return;
   }
 
-  panelRefs.hiddenCount.textContent = `${stats.hiddenCount} cachées / ${stats.totalCount}`;
+  panelRefs.hiddenCount.textContent = `${stats.hiddenCount} hidden / ${stats.totalCount}`;
 }
 
+/**
+ * Persist current state to storage
+ * @returns {Promise<void>}
+ */
 async function persistState() {
   await storageSet({
     [STORAGE_KEYS.blacklist]: state.blacklist,
@@ -193,6 +240,12 @@ async function persistState() {
   });
 }
 
+/**
+ * Apply state changes: re-render UI and optionally persist
+ * @param {Object} options - Options object
+ * @param {boolean} options.skipPersist - If true, don't persist to storage
+ * @returns {Promise<void>}
+ */
 async function applyState(options = {}) {
   renderStats();
 
@@ -203,13 +256,20 @@ async function applyState(options = {}) {
   syncUiFromState();
 }
 
+/**
+ * Display status message to user
+ * @param {string} message - Message to display
+ * @returns {void}
+ */
 function setStatus(message) {
   if (!panelRefs) return;
   panelRefs.status.textContent = message;
 }
 
 /**
- * Échappe le HTML pour éviter les injections.
+ * Escape HTML to prevent XSS injection
+ * @param {string} text - Text to escape
+ * @returns {string} Escaped HTML-safe text
  */
 function escapeHtml(text) {
   const div = document.createElement("div");
@@ -218,7 +278,11 @@ function escapeHtml(text) {
 }
 
 /**
- * Génère les tags interactifs (blacklist ou whitelist).
+ * Render interactive tags for a keyword list
+ * @param {string[]} list - List of keywords
+ * @param {HTMLElement} containerRef - Container element where tags go
+ * @param {string} listName - Name of list ('blacklist' or 'whitelist')
+ * @returns {void}
  */
 function renderTags(list, containerRef, listName) {
   const isWhitelist = listName === 'whitelist';
@@ -231,25 +295,33 @@ function renderTags(list, containerRef, listName) {
       e.stopPropagation();
       state[listName] = state[listName].filter((k) => k !== keyword);
       await applyState();
-      const action = listName === 'blacklist' ? 'Supprimé' : 'Whitelist supprimée';
+      const action = listName === 'blacklist' ? 'Removed' : 'Whitelist removed';
       setStatus(`${action}: ${keyword}`);
     });
     containerRef.appendChild(tag);
   });
 }
 
+/**
+ * Sync UI elements with current state
+ * @returns {void}
+ */
 function syncUiFromState() {
   if (!panelRefs) {
     return;
   }
 
-  panelRefs.toggleFilter.textContent = state.filterEnabled ? "⊙ Actif" : "⊘ Inactif";
+  panelRefs.toggleFilter.textContent = state.filterEnabled ? "⊙ Active" : "⊘ Inactive";
   panelRefs.toggleFilter.style.background = state.filterEnabled ? "#31a24c" : "#d32f2f";
 
   renderTags(state.blacklist, panelRefs.blacklistTags, 'blacklist');
   renderTags(state.whitelist, panelRefs.whitelistTags, 'whitelist');
 }
 
+/**
+ * Load state from storage and populate application state
+ * @returns {Promise<void>}
+ */
 async function loadState() {
   const data = await storageGet();
 
@@ -266,89 +338,42 @@ async function loadState() {
 }
 
 function createPanel() {
-  // ===== INJECTER LES STYLES MODERNES =====
-  if (!document.getElementById("jf-panel-styles")) {
-    const styleSheet = document.createElement("style");
-    styleSheet.id = "jf-panel-styles";
-    styleSheet.textContent = `
-      #forem-job-filter-panel {
-        position: fixed;
-        top: 100px;
-        right: 20px;
-        width: 320px;
-        background: linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%);
-        border: 1px solid #ddd;
-        border-radius: 12px;
-        padding: 16px;
-        z-index: 999999;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        font-size: 13px;
-        color: #333;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-      }
-      #forem-job-filter-panel * { box-sizing: border-box; }
-      .jf-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-weight: 600; }
-      .jf-toggle-btn { background: none; border: none; cursor: pointer; font-size: 18px; padding: 4px; }
-      .jf-body { display: block; }
-      .jf-body.hidden { display: none; }
-      .jf-section { margin-bottom: 14px; }
-      .jf-section-title { font-weight: 600; font-size: 12px; text-transform: uppercase; color: #666; margin-bottom: 8px; }
-      .jf-tags-container { min-height: 32px; display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; padding: 8px; background: #f5f5f5; border-radius: 6px; border: 1px solid #eee; }
-      .jf-tag { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: #0a66c2; color: white; border-radius: 16px; font-size: 12px; white-space: nowrap; }
-      .jf-tag-whitelist { background: #31a24c; }
-      .jf-tag-remove { background: none; border: none; color: inherit; cursor: pointer; font-size: 16px; padding: 0; line-height: 1; margin: -4px -6px -4px 2px; }
-      .jf-input-row { display: flex; gap: 6px; margin-bottom: 8px; }
-      .jf-input-row input { flex: 1; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: 13px; min-width: 0; }
-      .jf-input-row input:focus { outline: none; border-color: #0a66c2; box-shadow: 0 0 0 3px rgba(10, 102, 194, 0.1); }
-      .jf-btn-add-combined { display: inline-flex; align-items: center; gap: 0; border: none; cursor: pointer; border-radius: 6px; transition: all 0.2s; overflow: hidden; flex: 0 0 auto; }
-      .jf-add-plus { background: #1b5e20; color: white; font-weight: bold; font-size: 10px; padding: 6px 6px; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 32px; line-height: 1; }
-      .jf-add-text { background: #81c784; color: white; font-size: 13px; font-weight: 500; padding: 6px 10px; display: inline-flex; align-items: center; line-height: 1; height: 32px; }
-      .jf-btn-add-combined:hover .jf-add-plus { background: #2d7a3a; }
-      .jf-btn-add-combined:hover .jf-add-text { background: #66bb6a; }
-      .jf-btn-add-combined:active { transform: scale(0.98); }
-      .jf-status { margin: 8px 0 0 0; padding: 6px 8px; background: #f0f0f0; border-left: 3px solid #0a66c2; border-radius: 4px; font-size: 12px; color: #444; min-height: 18px; }
-      .jf-counter { margin: 10px 0 0 0; padding: 8px; background: #e8f1ff; border-radius: 6px; font-size: 12px; color: #0a66c2; font-weight: 500; text-align: center; }
-      .jf-toggle-filter { padding: 6px 12px; font-size: 12px; font-weight: 600; border: none; border-radius: 6px; cursor: pointer; width: 100%; color: white; }
-      @media (max-width: 600px) { #forem-job-filter-panel { width: 280px; right: 10px; top: 50px; } }
-    `;
-    document.head.appendChild(styleSheet);
-  }
-
-  // ===== CRÉER LE PANNEAU HTML =====
+  // ===== CREATE PANEL HTML =====
+  // Styles are loaded from styles.css via manifest.json
   const panel = document.createElement("div");
   panel.id = "forem-job-filter-panel";
   panel.innerHTML = `
     <div class="jf-header">
       <strong>🎯 Forem Job Filter</strong>
-      <button class="jf-toggle-btn" id="jfToggleBody" title="Afficher/masquer">−</button>
+      <button class="jf-toggle-btn" id="jfToggleBody" title="Show/hide">−</button>
     </div>
     <div id="jfBody" class="jf-body">
       
       <div class="jf-section">
-        <div class="jf-section-title">Filtre Principal</div>
-        <button id="toggleFilter" class="jf-toggle-filter">⊙ Actif</button>
+        <div class="jf-section-title">Main Filter</div>
+        <button id="toggleFilter" class="jf-toggle-filter">⊙ Active</button>
       </div>
 
       <div class="jf-section">
-        <div class="jf-section-title">Blacklist (masquer)</div>
+        <div class="jf-section-title">Blacklist (hide)</div>
         <div id="blacklistTags" class="jf-tags-container"></div>
         <div class="jf-input-row">
-          <input id="blacklistInput" type="text" placeholder="+ Ajouter un mot-clé (Enter)" />
-          <button id="addBlacklistBtn" class="jf-btn-add-combined" title="Ajouter"><span class="jf-add-plus">+</span><span class="jf-add-text">Ajouter</span></button>
+          <input id="blacklistInput" type="text" placeholder="+ Add keyword (Enter)" />
+          <button id="addBlacklistBtn" class="jf-btn-add-combined" title="Add"><span class="jf-add-plus">+</span><span class="jf-add-text">Add</span></button>
         </div>
       </div>
 
       <div class="jf-section">
-        <div class="jf-section-title">Whitelist (forcer)</div>
+        <div class="jf-section-title">Whitelist (force show)</div>
         <div id="whitelistTags" class="jf-tags-container"></div>
         <div class="jf-input-row">
-          <input id="whitelistInput" type="text" placeholder="+ Ajouter une priorité (Enter)" />
-          <button id="addWhitelistBtn" class="jf-btn-add-combined" title="Ajouter"><span class="jf-add-plus">+</span><span class="jf-add-text">Ajouter</span></button>
+          <input id="whitelistInput" type="text" placeholder="+ Add priority (Enter)" />
+          <button id="addWhitelistBtn" class="jf-btn-add-combined" title="Add"><span class="jf-add-plus">+</span><span class="jf-add-text">Add</span></button>
         </div>
       </div>
 
-      <div id="hiddenCount" class="jf-counter">0 cachées / 0</div>
-      <div id="status" class="jf-status">Prêt.</div>
+      <div id="hiddenCount" class="jf-counter">0 hidden / 0</div>
+      <div id="status" class="jf-status">Ready.</div>
     </div>
   `;
 
@@ -385,20 +410,20 @@ function createPanel() {
   panelRefs.toggleFilter.addEventListener("click", async () => {
     state.filterEnabled = !state.filterEnabled;
     await applyState();
-    setStatus(state.filterEnabled ? "Filtre activé." : "Filtre désactivé.");
+    setStatus(state.filterEnabled ? "Filter enabled." : "Filter disabled.");
   });
 
-  // Blacklist ET Whitelist : event delegation sur le panneau
+  // Blacklist & Whitelist: event delegation on panel
   async function addKeyword(listName, inputRef) {
     const word = inputRef.value.trim();
     if (!word) {
-      setStatus(listName === 'blacklist' ? "Entrez un mot-clé." : "Entrez une priorité.");
+      setStatus(listName === 'blacklist' ? "Enter a keyword." : "Enter a priority.");
       return;
     }
     state[listName] = normalizeKeywords([...state[listName], word]);
     inputRef.value = "";
     await applyState();
-    setStatus(listName === 'blacklist' ? `Ajouté : ${word}` : `Whitelist : ${word}`);
+    setStatus(listName === 'blacklist' ? `Added: ${word}` : `Whitelist: ${word}`);
   }
 
   panel.addEventListener("keypress", async (event) => {
@@ -416,8 +441,13 @@ function createPanel() {
 
 }
 
+/**
+ * Setup MutationObserver to watch for dynamic DOM changes
+ * Disconnects automatically on page unload
+ * @returns {void}
+ */
 function observeDynamicContent() {
-  const observer = new MutationObserver(() => {
+  mutationObserver = new MutationObserver(() => {
     if (filterTimer) {
       clearTimeout(filterTimer);
     }
@@ -426,17 +456,36 @@ function observeDynamicContent() {
     }, 120);
   });
 
-  observer.observe(document.body, {
+  mutationObserver.observe(document.body, {
     childList: true,
     subtree: true
   });
+
+  // Cleanup on unload
+  window.addEventListener("beforeunload", () => {
+    if (mutationObserver) {
+      mutationObserver.disconnect();
+    }
+    if (filterTimer) {
+      clearTimeout(filterTimer);
+    }
+  });
 }
 
+/**
+ * Initialize the extension: load state, create UI, setup observers
+ * @returns {Promise<void>}
+ */
 async function init() {
-  await loadState();
-  createPanel();
-  await applyState({ skipPersist: true });
-  observeDynamicContent();
+  try {
+    await loadState();
+    createPanel();
+    await applyState({ skipPersist: true });
+    observeDynamicContent();
+    console.log("[Content] ForemJobFilter initialized");
+  } catch (error) {
+    console.error("[Content] Initialization failed:", error);
+  }
 }
 
 init();
